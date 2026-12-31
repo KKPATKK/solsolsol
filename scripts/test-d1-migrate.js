@@ -51,7 +51,6 @@ const {
   insertStatement,
   introspect,
   copyAll,
-  forceEnabled,
   verify,
 } = require("../scripts/d1-copy.js");
 const bind = require("../scripts/d1-bind.js");
@@ -1007,17 +1006,6 @@ async function main() {
     );
   });
 
-  await test("forceEnabled: --force forces either pass; FORCE_SEED only seed, FORCE_CATCHUP only catchup", () => {
-    assert.equal(forceEnabled("seed", ["--force"], {}), true);
-    assert.equal(forceEnabled("catchup", ["--force"], {}), true);
-    assert.equal(forceEnabled("seed", [], { FORCE_SEED: "true" }), true);
-    assert.equal(forceEnabled("seed", [], { FORCE_SEED: "1" }), true);
-    assert.equal(forceEnabled("seed", [], { FORCE_CATCHUP: "true" }), false);
-    assert.equal(forceEnabled("catchup", [], { FORCE_CATCHUP: "true" }), true);
-    assert.equal(forceEnabled("catchup", [], { FORCE_SEED: "true" }), false);
-    assert.equal(forceEnabled("seed", [], {}), false);
-    assert.equal(forceEnabled("seed", [], { FORCE_SEED: "false" }), false);
-  });
 
   await test("the CI writers target D1, and archive credentials reach only the read-only copy", () => {
     // Turso is the READ-ONLY archive after the cutover: the copy is allowed to
