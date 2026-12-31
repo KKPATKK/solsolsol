@@ -7490,28 +7490,18 @@ export class Scanner {
       // createdAt so coins enter the re-eval pool with their true birth
       // time. Sized by JUPITER_RECENT_LIMIT (0 = disabled); best-effort —
       // failures return [] and the scan continues.
+      //
+      // FETCHED AFTER THE PAIR FALLBACK, NOT IN THIS FAN-OUT (2026-12-31).
+      // The Jupiter client is SHARED with the pair fallback: at
+      // JUPITER_REQUEST_INTERVAL_MS=500 and 5 requests per ~10s window, a
+      // /recent call dispatched here took the first bulk slot and, on a 429,
+      // armed the pause that then blocked the SAME tick's pair fallback — the
+      // one leg whose answer the gates need now. The request now runs right
+      // after the fallback (see the `diag.pairsJup` block below) and its rows
+      // are merged into the registration list there. Declared here so the
+      // dedupe and attribution tables below keep their shape and order (jup
+      // still ranks above meteora in `discoveredVia`).
       let jupProfiles: TokenProfile[] = [];
-      if (this.jupiter && this.config.jupiterRecentLimit > 0) {
-        feedJobs.push(
-          this.feedLeg(diag, "jup", this.fetchFeedCapped(
-            () =>
-              this.jupiter!.fetchRecentTokens(this.config.jupiterRecentLimit),
-            [],
-            feedDeadline,
-          )
-            .then((p) => {
-              jupProfiles = p;
-              diag.jup = p.length;
-            })
-            .catch((err: unknown) => {
-              console.error(
-                "[scanner] jupiter recent discovery failed:",
-                err instanceof Error ? err.message : err,
-              );
-            }),
-          ),
-        );
-      }
       // Jupiter Token v2 trending — momentum feed (free, no key). Mostly
       // older than the qualifying window; kept for early catch of
       // resurging mints. Sized by JUPITER_TRENDING_LIMIT (0 = disabled);
@@ -8175,6 +8165,57 @@ export class Scanner {
         }
         diag.pairsJup = pairsByToken.size - beforeJup;
       }
+      // JUPITER /recent AFTER THE PAIR FALLBACK (2026-12-31). See the note at
+      // the feed-phase declaration: the shared client's window and its 429
+      // pause belong to the pair fallback FIRST and the discovery feed second.
+      // The ask shares the front window (frontDeadline), so a tick with no
+      // room left simply skips it — the next tick's /recent carries the same
+      // ~50s launch window anyway. Its coins are registered below but were
+      // never in `addresses`, so they carry no pair this tick (matchCoins
+      // skips a pairless coin) and are NOT counted in `pairsMissing` — a coin
+      // never asked for pairs is not a coverage gap. They enter the re-eval
+      // pool with their true launch time; they are seconds old, well before
+      // any chat's age gate, so nothing is judged late.
+      const recentRoom = frontDeadline - Date.now();
+      if (
+        this.jupiter &&
+        this.config.jupiterRecentLimit > 0 &&
+        recentRoom > 250
+      ) {
+        // Abort the call when the window closes, not just stop waiting: one
+        // still queued in the shared throttle would otherwise dispatch LATER,
+        // into the gate phase — the orphan dispatch the pair fallback's
+        // chunks already abort (see fetchTokenDataBatch).
+        const recentAbort = new AbortController();
+        let recentTimer: ReturnType<typeof setTimeout> | undefined;
+        const recent = Promise.race([
+          // The async IIFE turns a synchronously-throwing test double (no
+          // fetchRecentTokens method) into a rejection the catch below owns.
+          (async () =>
+            this.jupiter!.fetchRecentTokens(
+              this.config.jupiterRecentLimit,
+              recentAbort.signal,
+            ))(),
+          new Promise<TokenProfile[]>((resolve) => {
+            recentTimer = setTimeout(() => {
+              recentAbort.abort(new Error("recent window spent"));
+              resolve([]);
+            }, recentRoom);
+          }),
+        ]);
+        jupProfiles = await this.feedLeg(diag, "jup", recent)
+          .catch((err: unknown) => {
+            console.error(
+              "[scanner] jupiter recent discovery failed:",
+              err instanceof Error ? err.message : err,
+            );
+            return [] as TokenProfile[];
+          })
+          .finally(() => {
+            if (recentTimer !== undefined) clearTimeout(recentTimer);
+          });
+        diag.jup = jupProfiles.length;
+      }
       // The bridge's final contribution (see fillPairGapsFromPriorCache). Set
       // after the Jupiter merge so a lane-refreshed coin is not counted twice.
       diag.pairsReused = reusedPairs.size;
@@ -8209,6 +8250,25 @@ export class Scanner {
       diag.pairsMissing = missingFeed + missingPool;
       diag.pairsMissingFeed = missingFeed;
       diag.pairsMissingPool = missingPool;
+      // Merge the late Jupiter /recent rows into the REGISTRATION list (see
+      // the note by the pair fallback). They stay out of `feedOnly` /
+      // `scannedProfiles` / `pairsMissing`: no pair was asked for them this
+      // tick, and matchCoins would skip a pairless coin anyway. Appending them
+      // to `feedProfiles` puts them in `token_stats` with their true launch
+      // time, which is what this feed is for — the rest of the tick re-reads
+      // them from the re-eval pool once they age into the qualifying window.
+      if (jupProfiles.length > 0) {
+        const knownFeed = new Set(feedProfiles.map((p) => p.tokenAddress));
+        let added = 0;
+        for (const profile of jupProfiles) {
+          if (knownFeed.has(profile.tokenAddress)) continue;
+          knownFeed.add(profile.tokenAddress);
+          feedProfiles.push(profile);
+          discoveredVia.set(profile.tokenAddress, "jup");
+          added += 1;
+        }
+        diag.pool += added;
+      }
       // The freshness mark's input (2026-10-08 — see poolSweepMisses). Two
       // deliberate narrowings: the list is built from the ROTATION SLICE, not
       // from scannedProfiles, because a feed coin's missing pair is its normal

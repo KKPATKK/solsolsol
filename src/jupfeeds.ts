@@ -904,6 +904,19 @@ export class JupTokensClient {
           }));
       const res = await this.throttle.run<Response | null>(
         () => {
+          // A 429 that landed while this call waited for its slot must stop
+          // it HERE (2026-12-31), not only at get()'s entry check: the wait
+          // can be a full spacing — or longer behind a priority read — and
+          // another call on this client can arm the pause during it. Without
+          // this re-check the queued call still dispatched into the window
+          // that had just refused the client. The card read (`allowPaused`)
+          // is the one call allowed through a pause (see get's note), so only
+          // bulk lanes are dropped. A paused drop is "not sent" like a
+          // stood-down one, and does NOT count in bulkStoodDown (that counter
+          // is the card-slot trade only).
+          if (!allowPaused && this.rateLimited()) {
+            return Promise.resolve(null);
+          }
           // The card's reserved slot (see JUP_WINDOW_BULK_MAX). Checked at
           // DISPATCH, not at enqueue: the throttle may have held this call for
           // a second, and the window that matters is the one the request
@@ -1175,7 +1188,15 @@ export class JupTokensClient {
   }
 
   /** Newest launchpad launches (pump.fun & co.), newest first. */
-  async fetchRecentTokens(limit: number): Promise<TokenProfile[]> {
+  async fetchRecentTokens(
+    limit: number,
+    /**
+     * Optional caller abort (the scanner's front-window race, 2026-12-31): a
+     * cut ask that is still queued in the shared throttle never dispatches
+     * later, into the gate phase. Same contract as fetchTokenDataBatch's.
+     */
+    signal?: AbortSignal,
+  ): Promise<TokenProfile[]> {
     const wanted = Math.max(1, Math.min(Math.floor(limit), 100));
     // The upstream `/recent` endpoint has no pagination or limit contract: a
     // live probe of 30, 70, 100, offset=30 and page=2 all answered exactly 30
@@ -1183,7 +1204,7 @@ export class JupTokensClient {
     // client slice for the Turso rows-read guard, but do not read `wanted` as
     // a promise that the provider will fill it — values above 30 do not add
     // discovery rows until Jupiter lifts the cap.
-    return parseJupTokens(await this.get(`/recent?limit=${wanted}`)).slice(
+    return parseJupTokens(await this.get(`/recent?limit=${wanted}`, signal)).slice(
       0,
       wanted,
     );

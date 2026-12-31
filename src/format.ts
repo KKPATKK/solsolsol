@@ -48,6 +48,7 @@ export function fmtUsd(value: number): string {
           style: "currency",
           currency: "USD",
           notation: "compact",
+          minimumFractionDigits: 2,
           maximumFractionDigits: 2,
         }),
     ).format(value);
