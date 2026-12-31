@@ -51,6 +51,7 @@ const {
   insertStatement,
   introspect,
   copyAll,
+  forceEnabled,
   verify,
 } = require("../scripts/d1-copy.js");
 const bind = require("../scripts/d1-bind.js");
@@ -970,6 +971,26 @@ async function main() {
     assert.match(catchupStep.body, /secrets\.TURSO_AUTH_TOKEN/);
     assert.match(catchupStep.body, /FORCE_CATCHUP/);
 
+    // resync: a manual-only switch that forces the pre-deploy seed (and the
+    // post-deploy catch-up) so a stale D1 is never switched on. A push run must
+    // never set FORCE_SEED, or every normal deploy would overwrite live D1
+    // from the frozen archive.
+    assert.match(yml, /^  workflow_dispatch:$/m, "deploy.yml must stay dispatchable");
+    assert.match(yml, /^      resync:$/m, "workflow_dispatch must offer a resync input");
+    const resyncBlock = yml.slice(yml.indexOf("      resync:"), yml.indexOf("      resync:") + 300);
+    assert.match(resyncBlock, /type: boolean/, "resync must be a boolean input");
+    assert.match(resyncBlock, /default: false/, "resync must default to false");
+    assert.match(
+      seedStep.body,
+      /FORCE_SEED: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.resync \}\}/,
+      "the seed may only be forced by a manual resync dispatch",
+    );
+    assert.match(
+      catchupStep.body,
+      /FORCE_CATCHUP: \$\{\{ inputs\.catchup \|\| inputs\.resync \}\}/,
+      "resync must also force the catch-up pass",
+    );
+
     // No committed database id, anywhere: it belongs to the account, not the
     // repository (see scripts/d1-bind.js), and a committed one would bind every
     // local deploy to someone else's database.
@@ -984,6 +1005,18 @@ async function main() {
       false,
       "wrangler.toml must not carry a committed D1 binding — CI injects it",
     );
+  });
+
+  await test("forceEnabled: --force forces either pass; FORCE_SEED only seed, FORCE_CATCHUP only catchup", () => {
+    assert.equal(forceEnabled("seed", ["--force"], {}), true);
+    assert.equal(forceEnabled("catchup", ["--force"], {}), true);
+    assert.equal(forceEnabled("seed", [], { FORCE_SEED: "true" }), true);
+    assert.equal(forceEnabled("seed", [], { FORCE_SEED: "1" }), true);
+    assert.equal(forceEnabled("seed", [], { FORCE_CATCHUP: "true" }), false);
+    assert.equal(forceEnabled("catchup", [], { FORCE_CATCHUP: "true" }), true);
+    assert.equal(forceEnabled("catchup", [], { FORCE_SEED: "true" }), false);
+    assert.equal(forceEnabled("seed", [], {}), false);
+    assert.equal(forceEnabled("seed", [], { FORCE_SEED: "false" }), false);
   });
 
   await test("the CI writers target D1, and archive credentials reach only the read-only copy", () => {

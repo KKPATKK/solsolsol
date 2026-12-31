@@ -28,6 +28,14 @@ on:
         description: "Force the Turso→D1 catch-up (fills rows D1 lacks; never overwrites)"
         type: boolean
         default: false
+      # Only while prod still writes Turso (e.g. a deploy dropped the binding):
+      # forces the pre-deploy seed to OVERWRITE D1 with the live Turso rows so a
+      # stale D1 is never switched on. Never use after the cutover — it would
+      # roll live D1 back to the frozen archive. Push runs never force the seed.
+      resync:
+        description: "Force a full Turso → D1 seed before deploy (only safe while prod still writes Turso)"
+        type: boolean
+        default: false
 
 # One run at a time. The migration reads the entire archive and writes D1, and
 # two overlapping runs could interleave a seed with a catch-up — or two binds
@@ -93,6 +101,9 @@ jobs:
           D1_DATABASE_ID: ${{ steps.database.outputs.database_id }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          # Manual-only override: a push never forces the seed, so live D1 is
+          # never overwritten from the archive by a normal deploy.
+          FORCE_SEED: ${{ github.event_name == 'workflow_dispatch' && inputs.resync }}
         run: node scripts/d1-copy.js seed
 
   deploy:
@@ -262,6 +273,8 @@ jobs:
           # The manual "fill the gaps now" button (workflow_dispatch). The
           # script reads it instead of the shell building a flag out of an
           # expression, which is also what keeps the push path free of one.
-          FORCE_CATCHUP: ${{ inputs.catchup }}
+          # `resync` also forces it: after a forced seed, rows created between
+          # the seed and the deploy still need the insert-if-missing pass.
+          FORCE_CATCHUP: ${{ inputs.catchup || inputs.resync }}
         run: node scripts/d1-copy.js catchup
 

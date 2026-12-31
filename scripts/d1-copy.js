@@ -49,8 +49,9 @@
  *   node scripts/d1-copy.js catchup           # post-deploy, insert-if-missing
  *   node scripts/d1-copy.js verify            # counts only, non-zero if short
  *   node scripts/d1-copy.js seed --dry-run    # read Turso, write nothing
- * Flags: --force (ignore the pass's marker; the deploy workflow sets
- * FORCE_CATCHUP for its manual re-run input), --tables=a,b, --page-rows=N,
+ * Flags: --force (ignore the pass's marker), FORCE_SEED / FORCE_CATCHUP
+ * (pass-specific env equivalent, set by workflow_dispatch resync / catchup),
+ * --tables=a,b, --page-rows=N,
  * --dry-run (read the archive, build every statement, send nothing).
  */
 const fs = require("node:fs");
@@ -643,9 +644,21 @@ async function cmdSchema() {
   );
 }
 
+/**
+ * Is this pass forced to ignore its marker? `--force` forces either pass; the
+ * env flags are pass-specific so the deploy workflow can force the pre-deploy
+ * seed (FORCE_SEED, manual resync only) without also forcing the catch-up, and
+ * force the catch-up (FORCE_CATCHUP) without touching the seed.
+ */
+function forceEnabled(kind, argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--force")) return true;
+  const flag = kind === "seed" ? "FORCE_SEED" : "FORCE_CATCHUP";
+  return /^(1|true)$/i.test(env[flag] ?? "");
+}
+
 async function runCopy(kind) {
   const dryRun = hasFlag("--dry-run");
-  const force = hasFlag("--force") || envFlag("FORCE_CATCHUP");
+  const force = forceEnabled(kind);
   const pageRows = Number(arg("--page-rows", PAGE_ROWS));
   const only = arg("--tables", null);
   const mode = kind === "seed" ? "upsert" : "ignore";
@@ -742,6 +755,7 @@ module.exports = {
   copyAll,
   copyTable,
   countRows,
+  forceEnabled,
   insertStatement,
   introspect,
   readPage,
