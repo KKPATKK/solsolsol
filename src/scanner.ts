@@ -2191,10 +2191,9 @@ export function poolSweepNoReading(
  * tick.
  *
  * The rule is now: enter on the old transport reading (coverage under half)
- * OR when ANY rotation-slice coin is unanswered. A pool coin is the one class
- * that provably HAD a pair — the feed's fresh bonding-curve launches often
- * have none, which is why they are not allowed to trigger the leg on their
- * own.
+ * OR when ANY rotation-slice coin is unanswered OR when feed misses exceed
+ * PAIR_FEED_GAP_TRIGGER (see that constant). A single feed miss is still not
+ * a trigger: the feed's fresh bonding-curve launches often have no pair yet.
  *
  * The ask order is POOL FIRST. This lane is capped (100 mints per request,
  * four bulk requests per provider window) and `missing` used to preserve the
@@ -2202,21 +2201,48 @@ export function poolSweepNoReading(
  * have no pair while the rotation slice starved at the tail. The tracker head
  * stays last for the same reason it always did: its own pass owns those rows.
  */
+/**
+ * Feed misses a tick must have before they trigger the Jupiter pair fallback
+ * on their own (2027-01-01).
+ *
+ * A fresh bonding-curve launch with no pair is normal, so ONE feed miss must
+ * not spend a Jupiter chunk. But measured over 24h of skipped ticks, feed
+ * misses were the bulk of `pairsMissing`: a feed-gap-only trigger at >1 hit
+ * 80 of 81 skipped ticks (median 25 coins, one 100-mint chunk), yet the first
+ * cut only counted them at all when coverage fell under half or a pool coin
+ * was missing. 20 is the line that skips the occasional pairless launch
+ * while catching the real gap (45/81 skipped ticks at >20). The chunk budget
+ * and the shared client's rate window still bound it, so a triggered tick
+ * stays about one extra request.
+ */
+export const PAIR_FEED_GAP_TRIGGER = 20;
+
 export function pairFallbackPlan(
   addresses: readonly string[],
   poolTokens: ReadonlySet<string>,
   answers: { has(token: string): boolean; size: number },
-): { missing: string[]; poolMissing: number; underHalfCoverage: boolean } {
+  feedTokens: ReadonlySet<string>,
+): {
+  missing: string[];
+  poolMissing: number;
+  feedMissing: number;
+  underHalfCoverage: boolean;
+} {
   const poolMissing: string[] = [];
   const rest: string[] = [];
+  let feedMissing = 0;
   for (const address of addresses) {
     if (answers.has(address)) continue;
     if (poolTokens.has(address)) poolMissing.push(address);
-    else rest.push(address);
+    else {
+      rest.push(address);
+      if (feedTokens.has(address)) feedMissing += 1;
+    }
   }
   return {
     missing: [...poolMissing, ...rest],
     poolMissing: poolMissing.length,
+    feedMissing,
     underHalfCoverage: answers.size < addresses.length * 0.5,
   };
 }
@@ -8108,13 +8134,23 @@ export class Scanner {
       // alone left every partially-answered tick unpatched — Dex can return
       // 60% (some batches 429) and the remaining 40% never reached Jupiter.
       // A missing ROTATION-SLICE coin is now its own trigger, because that is
-      // the class the gates can actually judge (see pairFallbackPlan). The
-      // ask order is pool-first for the same reason: this lane's chunks are
-      // capped, and feed-first order spent them on bonding-curve coins with no
-      // pair while the pool tail starved.
-      const fallback = pairFallbackPlan(addresses, poolTokens, pairsByToken);
+      // the class the gates can actually judge (see pairFallbackPlan). A feed
+      // gap wider than PAIR_FEED_GAP_TRIGGER is now a third trigger: measured
+      // 2027-01-01, feed misses were most of the coins the fallback never
+      // asked for. The ask order is pool-first for the same reason: this
+      // lane's chunks are capped, and feed-first order spent them on
+      // bonding-curve coins with no pair while the pool tail starved.
+      const feedTokens = new Set(feedOnly.map((p) => p.tokenAddress));
+      const fallback = pairFallbackPlan(
+        addresses,
+        poolTokens,
+        pairsByToken,
+        feedTokens,
+      );
       if (
-        (fallback.underHalfCoverage || fallback.poolMissing > 0) &&
+        (fallback.underHalfCoverage ||
+          fallback.poolMissing > 0 ||
+          fallback.feedMissing > PAIR_FEED_GAP_TRIGGER) &&
         this.jupiter &&
         frontDeadline - Date.now() > JUP_FALLBACK_MIN_ROOM_MS
       ) {

@@ -5917,17 +5917,19 @@ async function main() {
     // and `pairsMissing` counted both as coins every gate had to skip. The
     // plan must also spend a scarce chunk on the pool coins, not the feed's
     // (often pairless) fresh launches at the head of the address list.
-    const { pairFallbackPlan } = require("../dist/scanner.js");
+    const { pairFallbackPlan, PAIR_FEED_GAP_TRIGGER } = require("../dist/scanner.js");
     const pool = new Set(["P1", "P2"]);
+    const feed = new Set(["F1", "F2"]);
     const addresses = ["F1", "P1", "F2", "P2", "HEAD"];
     const answers = new Map([
       ["F1", {}],
       ["F2", {}],
       ["HEAD", {}],
     ]);
-    const plan = pairFallbackPlan(addresses, pool, answers);
+    const plan = pairFallbackPlan(addresses, pool, answers, feed);
     assert.deepEqual(plan.missing, ["P1", "P2"], "pool holes are asked first");
     assert.equal(plan.poolMissing, 2);
+    assert.equal(plan.feedMissing, 0, "both feed coins were answered");
     assert.equal(
       plan.underHalfCoverage,
       false,
@@ -5935,15 +5937,46 @@ async function main() {
     );
     // The old transport reading still fires on a refused batch, with the pool
     // coins first and the tracker head last.
-    const refused = pairFallbackPlan(addresses, pool, new Map());
+    const refused = pairFallbackPlan(addresses, pool, new Map(), feed);
     assert.equal(refused.underHalfCoverage, true);
+    assert.equal(refused.feedMissing, 2);
     assert.deepEqual(refused.missing, ["P1", "P2", "F1", "F2", "HEAD"]);
-    // A tick with only FEED misses is not a fallback trigger by itself: those
-    // coins may legitimately be bonding curves with no pair yet.
-    const feedOnly = pairFallbackPlan(["F1", "F2"], new Set(), new Map([["F1", {}]]));
+    // A small feed gap is not a fallback trigger by itself: those coins may
+    // legitimately be bonding curves with no pair yet.
+    const feedOnly = pairFallbackPlan(
+      ["F1", "F2"],
+      new Set(),
+      new Map([["F1", {}]]),
+      feed,
+    );
     assert.equal(feedOnly.poolMissing, 0);
+    assert.equal(feedOnly.feedMissing, 1, "only the unanswered feed coin counts");
     assert.equal(feedOnly.underHalfCoverage, false, "1/2 is exactly half, not under it");
-    assert.equal(pairFallbackPlan(["F1"], new Set(), new Map()).underHalfCoverage, true);
+    assert.ok(
+      feedOnly.feedMissing <= PAIR_FEED_GAP_TRIGGER,
+      "one feed miss must stay under the feed-gap trigger",
+    );
+    // The tracker head is neither a pool hole nor a feed miss.
+    const headOnly = pairFallbackPlan(["HEAD"], new Set(), new Map(), feed);
+    assert.equal(headOnly.feedMissing, 0, "a missing tracker head is not a feed gap");
+    assert.equal(headOnly.poolMissing, 0);
+    // The feed-gap trigger itself: 21 unanswered feed coins fire, 20 do not.
+    const feedMints = Array.from({ length: 100 }, (_, i) => `F${i}`);
+    const feedSet = new Set(feedMints);
+    const gap = (missingCount) => {
+      const answered = new Map(
+        feedMints.slice(0, feedMints.length - missingCount).map((m) => [m, {}]),
+      );
+      return pairFallbackPlan(feedMints, new Set(), answered, feedSet);
+    };
+    assert.equal(PAIR_FEED_GAP_TRIGGER, 20, "the trigger line is 20 feed misses");
+    assert.equal(gap(20).feedMissing, 20, "exactly 20 stays under the trigger");
+    assert.equal(gap(21).feedMissing, 21, "21 crosses it");
+    assert.ok(
+      gap(21).poolMissing === 0 && gap(21).underHalfCoverage === false,
+      "the gap tick has no pool or coverage trigger, so the feed gap is what enters the leg",
+    );
+    assert.equal(pairFallbackPlan(["F1"], new Set(), new Map(), feed).underHalfCoverage, true);
     // Wiring: the summary's total is the split's sum, and the leg asks the
     // plan's ordered list (the source pins are stripped of comments/space).
     const strip = (text) =>
@@ -5955,12 +5988,12 @@ async function main() {
       fs.readFileSync(path.join(__dirname, "..", "src", "scanner.ts"), "utf8"),
     );
     assert.ok(
-      scannerSrc.includes("constfallback=pairFallbackPlan(addresses,poolTokens,pairsByToken)"),
-      "the scanner must build the plan from the address list, the pool slice and the answers",
+      scannerSrc.includes("constfallback=pairFallbackPlan(addresses,poolTokens,pairsByToken,feedTokens,"),
+      "the scanner must build the plan from the address list, the pool slice, the answers and the feed tokens",
     );
     assert.ok(
-      scannerSrc.includes("fallback.underHalfCoverage||fallback.poolMissing>0"),
-      "the leg must fire on EITHER the transport reading or a pool hole",
+      scannerSrc.includes("fallback.underHalfCoverage||fallback.poolMissing>0||fallback.feedMissing>PAIR_FEED_GAP_TRIGGER"),
+      "the leg must fire on the transport reading, a pool hole OR a feed gap over the trigger",
     );
     assert.ok(
       scannerSrc.includes("fetchTokenDataBatch(fallback.missing,frontDeadline,)"),
