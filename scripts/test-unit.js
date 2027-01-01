@@ -5943,38 +5943,30 @@ async function main() {
     assert.deepEqual(refused.missing, ["P1", "P2", "F1", "F2", "HEAD"]);
     // A small feed gap is not a fallback trigger by itself: those coins may
     // legitimately be bonding curves with no pair yet.
-    const feedOnly = pairFallbackPlan(
-      ["F1", "F2"],
-      new Set(),
-      new Map([["F1", {}]]),
-      feed,
-    );
+    const feedOnly = pairFallbackPlan(["F1", "F2"], new Set(), new Map([["F1", {}]]), feed);
     assert.equal(feedOnly.poolMissing, 0);
     assert.equal(feedOnly.feedMissing, 1, "only the unanswered feed coin counts");
     assert.equal(feedOnly.underHalfCoverage, false, "1/2 is exactly half, not under it");
-    assert.ok(
-      feedOnly.feedMissing <= PAIR_FEED_GAP_TRIGGER,
-      "one feed miss must stay under the feed-gap trigger",
-    );
     // The tracker head is neither a pool hole nor a feed miss.
     const headOnly = pairFallbackPlan(["HEAD"], new Set(), new Map(), feed);
-    assert.equal(headOnly.feedMissing, 0, "a missing tracker head is not a feed gap");
-    assert.equal(headOnly.poolMissing, 0);
+    assert.deepEqual([headOnly.poolMissing, headOnly.feedMissing], [0, 0]);
     // The feed-gap trigger itself: 21 unanswered feed coins fire, 20 do not.
     const feedMints = Array.from({ length: 100 }, (_, i) => `F${i}`);
     const feedSet = new Set(feedMints);
-    const gap = (missingCount) => {
-      const answered = new Map(
-        feedMints.slice(0, feedMints.length - missingCount).map((m) => [m, {}]),
+    const gap = (n) =>
+      pairFallbackPlan(
+        feedMints,
+        new Set(),
+        new Map(feedMints.slice(0, feedMints.length - n).map((m) => [m, {}])),
+        feedSet,
       );
-      return pairFallbackPlan(feedMints, new Set(), answered, feedSet);
-    };
     assert.equal(PAIR_FEED_GAP_TRIGGER, 20, "the trigger line is 20 feed misses");
     assert.equal(gap(20).feedMissing, 20, "exactly 20 stays under the trigger");
     assert.equal(gap(21).feedMissing, 21, "21 crosses it");
-    assert.ok(
-      gap(21).poolMissing === 0 && gap(21).underHalfCoverage === false,
-      "the gap tick has no pool or coverage trigger, so the feed gap is what enters the leg",
+    assert.deepEqual(
+      [gap(21).poolMissing, gap(21).underHalfCoverage],
+      [0, false],
+      "no pool or coverage trigger on the gap tick — the feed gap alone enters the leg",
     );
     assert.equal(pairFallbackPlan(["F1"], new Set(), new Map(), feed).underHalfCoverage, true);
     // Wiring: the summary's total is the split's sum, and the leg asks the
@@ -5988,7 +5980,7 @@ async function main() {
       fs.readFileSync(path.join(__dirname, "..", "src", "scanner.ts"), "utf8"),
     );
     assert.ok(
-      scannerSrc.includes("constfallback=pairFallbackPlan(addresses,poolTokens,pairsByToken,feedTokens,"),
+      scannerSrc.includes("constfallback=pairFallbackPlan(addresses,poolTokens,pairsByToken,feedTokens)"),
       "the scanner must build the plan from the address list, the pool slice, the answers and the feed tokens",
     );
     assert.ok(

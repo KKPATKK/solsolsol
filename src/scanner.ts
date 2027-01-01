@@ -2179,6 +2179,19 @@ export function poolSweepNoReading(
 }
 
 /**
+ * Feed misses a tick must have before they trigger the Jupiter pair fallback
+ * on their own (2027-01-01).
+ *
+ * A fresh bonding-curve launch with no pair is normal, so one feed miss must
+ * not spend a Jupiter chunk. Measured over 24h of skipped ticks, though, feed
+ * misses were the bulk of `pairsMissing`: >20 hit 45 of 81 skipped ticks, a
+ * median 25 coins (one 100-mint chunk). The chunk budget and the shared
+ * client's rate window still bound a triggered tick to about one extra
+ * request.
+ */
+export const PAIR_FEED_GAP_TRIGGER = 20;
+
+/**
  * The Jupiter pair fallback's entry rule and ask order (2026-10-26).
  *
  * WHY (measured over 240 ticks): `pairsMissing` summed to 1,476 coin-ticks,
@@ -2201,22 +2214,6 @@ export function poolSweepNoReading(
  * have no pair while the rotation slice starved at the tail. The tracker head
  * stays last for the same reason it always did: its own pass owns those rows.
  */
-/**
- * Feed misses a tick must have before they trigger the Jupiter pair fallback
- * on their own (2027-01-01).
- *
- * A fresh bonding-curve launch with no pair is normal, so ONE feed miss must
- * not spend a Jupiter chunk. But measured over 24h of skipped ticks, feed
- * misses were the bulk of `pairsMissing`: a feed-gap-only trigger at >1 hit
- * 80 of 81 skipped ticks (median 25 coins, one 100-mint chunk), yet the first
- * cut only counted them at all when coverage fell under half or a pool coin
- * was missing. 20 is the line that skips the occasional pairless launch
- * while catching the real gap (45/81 skipped ticks at >20). The chunk budget
- * and the shared client's rate window still bound it, so a triggered tick
- * stays about one extra request.
- */
-export const PAIR_FEED_GAP_TRIGGER = 20;
-
 export function pairFallbackPlan(
   addresses: readonly string[],
   poolTokens: ReadonlySet<string>,
@@ -8067,9 +8064,10 @@ export class Scanner {
       );
       // CACHE BEFORE THE SECOND LANE, deliberately: a gap the previous map
       // can cover should not spend a Jupiter chunk. It runs only on the two
-      // shapes the fallback itself exists for — coverage under half, or a
-      // missing ROTATION-SLICE coin — so a healthy tick whose only misses are
-      // fresh feed launches (often pairless by design) never serves old data.
+      // shapes the bridge was built for — coverage under half, or a missing
+      // ROTATION-SLICE coin — so a healthy tick whose only misses are fresh
+      // feed launches (often pairless by design) never serves old data. A
+      // feed-gap-only tick does not open it either: those coins go to Jupiter.
       // The bridge is bounded by PAIR_CACHE_FALLBACK_MAX_AGE_MS and by each
       // Dex reading's contentAt; the returned set is the summary's
       // `pairsReused` and the next tick's no-chain guard.
@@ -8141,12 +8139,7 @@ export class Scanner {
       // lane's chunks are capped, and feed-first order spent them on
       // bonding-curve coins with no pair while the pool tail starved.
       const feedTokens = new Set(feedOnly.map((p) => p.tokenAddress));
-      const fallback = pairFallbackPlan(
-        addresses,
-        poolTokens,
-        pairsByToken,
-        feedTokens,
-      );
+      const fallback = pairFallbackPlan(addresses, poolTokens, pairsByToken, feedTokens);
       if (
         (fallback.underHalfCoverage ||
           fallback.poolMissing > 0 ||
