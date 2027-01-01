@@ -7506,40 +7506,14 @@ export class Scanner {
       // older than the qualifying window; kept for early catch of
       // resurging mints. Sized by JUPITER_TRENDING_LIMIT (0 = disabled);
       // best-effort — failures return [] and the scan continues.
+      //
+      // FETCHED AFTER THE PAIR FALLBACK, NOT IN THIS FAN-OUT (2027-01-01).
+      // The same shared-client rule as /recent above: a trending call
+      // dispatched here could take a bulk slot and, on a 429, arm the pause
+      // that blocked the same tick's pair fallback. The request now runs
+      // right after /recent (see the `diag.pairsJup` block below) within
+      // frontDeadline, and its rows are merged into the registration list.
       let jupTrendProfiles: TokenProfile[] = [];
-      if (this.jupiter && this.config.jupiterTrendLimit > 0 && !dropOptionalLeg("jupTrend")) {
-        // The page is ranked by 24h organic score, so its HEAD is blue chips
-        // and the qualifying band only appears deep in it — measured
-        // 2026-09-21: 0 of the top 15 entries fitted an $60K–$230K / 80min–26h
-        // window, 8 of the top 100 did. Hence a deep fetch
-        // (JUPITER_TRENDING_LIMIT, default 100) plus a band filter at PARSE
-        // time: the leg's one subrequest stays one, and the untouched blue
-        // chips never reach the pair phase, which is where feed size actually
-        // costs (see jupfeeds.parseJupTrendTokens and pairsForTracker).
-        const trendBand = trendBandFromChats(chats, RE_EVAL_AGE_MARGIN_MIN);
-        feedJobs.push(
-          this.feedLeg(diag, "jupTrend", this.fetchFeedCapped(
-            () =>
-              this.jupiter!.fetchTrendingTokens(
-                this.config.jupiterTrendLimit,
-                trendBand,
-              ),
-            [],
-            feedDeadline,
-          )
-            .then((p) => {
-              jupTrendProfiles = p;
-              diag.jupTrend = p.length;
-            })
-            .catch((err: unknown) => {
-              console.error(
-                "[scanner] jupiter trending discovery failed:",
-                err instanceof Error ? err.message : err,
-              );
-            }),
-          ),
-        );
-      }
       // Await the fan-out (each job is individually deadline-raced and
       // error-swallowed, so Promise.all here cannot reject and is bounded
       // by the feed deadline). A tripped tick budget lands at the next
@@ -8216,6 +8190,56 @@ export class Scanner {
           });
         diag.jup = jupProfiles.length;
       }
+      // JUPITER TRENDING AFTER THE PAIR FALLBACK (2027-01-01). Same contract
+      // as /recent above: the shared client's window and 429 pause belong to
+      // the pair fallback first and the discovery feeds second. Runs inside
+      // whatever front window is left (frontDeadline) with an abort, so a cut
+      // ask never dispatches into the gate phase. Its coins are registered
+      // below only — never in `addresses`, `feedOnly` or `pairsMissing`.
+      //
+      // The page is ranked by 24h organic score, so its HEAD is blue chips
+      // and the qualifying band only appears deep in it — measured
+      // 2026-09-21: 0 of the top 15 entries fitted an $60K–$230K / 80min–26h
+      // window, 8 of the top 100 did. Hence a deep fetch
+      // (JUPITER_TRENDING_LIMIT, default 100) plus a band filter at PARSE
+      // time (see jupfeeds.parseJupTrendTokens).
+      const trendRoom = frontDeadline - Date.now();
+      if (
+        this.jupiter &&
+        this.config.jupiterTrendLimit > 0 &&
+        trendRoom > 250 &&
+        !dropOptionalLeg("jupTrend")
+      ) {
+        const trendBand = trendBandFromChats(chats, RE_EVAL_AGE_MARGIN_MIN);
+        const trendAbort = new AbortController();
+        let trendTimer: ReturnType<typeof setTimeout> | undefined;
+        const trending = Promise.race([
+          (async () =>
+            this.jupiter!.fetchTrendingTokens(
+              this.config.jupiterTrendLimit,
+              trendBand,
+              trendAbort.signal,
+            ))(),
+          new Promise<TokenProfile[]>((resolve) => {
+            trendTimer = setTimeout(() => {
+              trendAbort.abort(new Error("trend window spent"));
+              resolve([]);
+            }, trendRoom);
+          }),
+        ]);
+        jupTrendProfiles = await this.feedLeg(diag, "jupTrend", trending)
+          .catch((err: unknown) => {
+            console.error(
+              "[scanner] jupiter trending discovery failed:",
+              err instanceof Error ? err.message : err,
+            );
+            return [] as TokenProfile[];
+          })
+          .finally(() => {
+            if (trendTimer !== undefined) clearTimeout(trendTimer);
+          });
+        diag.jupTrend = jupTrendProfiles.length;
+      }
       // The bridge's final contribution (see fillPairGapsFromPriorCache). Set
       // after the Jupiter merge so a lane-refreshed coin is not counted twice.
       diag.pairsReused = reusedPairs.size;
@@ -8265,6 +8289,21 @@ export class Scanner {
           knownFeed.add(profile.tokenAddress);
           feedProfiles.push(profile);
           discoveredVia.set(profile.tokenAddress, "jup");
+          added += 1;
+        }
+        diag.pool += added;
+      }
+      // Same late merge for the trending rows (see the note by the pair
+      // fallback). Appended after /recent, so a mint both feeds carry keeps
+      // the higher-priority `jup` attribution it was already given.
+      if (jupTrendProfiles.length > 0) {
+        const knownTrend = new Set(feedProfiles.map((p) => p.tokenAddress));
+        let added = 0;
+        for (const profile of jupTrendProfiles) {
+          if (knownTrend.has(profile.tokenAddress)) continue;
+          knownTrend.add(profile.tokenAddress);
+          feedProfiles.push(profile);
+          discoveredVia.set(profile.tokenAddress, "jupTrend");
           added += 1;
         }
         diag.pool += added;

@@ -1230,10 +1230,16 @@ export class JupTokensClient {
   async fetchTrendingTokens(
     limit: number,
     band: TrendBand | null = null,
+    /**
+     * Optional caller abort (the scanner's front-window race, 2027-01-01):
+     * same contract as fetchRecentTokens — a cut ask that is still queued in
+     * the shared throttle never dispatches later, into the gate phase.
+     */
+    signal?: AbortSignal,
   ): Promise<TokenProfile[]> {
     const wanted = Math.max(1, Math.min(Math.floor(limit), 100));
     return parseJupTrendTokens(
-      await this.get(`/toporganicscore/24h?limit=${wanted}`),
+      await this.get(`/toporganicscore/24h?limit=${wanted}`, signal),
       band,
       Date.now(),
     ).slice(0, wanted);

@@ -9636,6 +9636,60 @@ async function main() {
     }
   });
 
+  await test("Scanner: Jupiter trending runs AFTER the pair fallback, not in the feed fan-out", async () => {
+    // 2027-01-01: the same shared-client rule as /recent. Run in the feed
+    // fan-out, a trending call could take a bulk slot and a 429 it earned
+    // paused the pair fallback the gates needed on the same tick.
+    const { Scanner } = require("../dist/scanner.js");
+    const t = tmpDb();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+    try {
+      const db = new Db(t.p, undefined, t.client);
+      await db.init();
+      await db.saveChatSettings({ chatId: "chat-on", ...DEFAULT_SETTINGS, enabled: true });
+      const cfg = loadConfig({ JUPITER_TRENDING_LIMIT: "100" });
+      const dex = new DexScreenerClient(cfg);
+      dex.fetchLatestSolanaProfiles = async () => [{ tokenAddress: "FEEDCOIN1" }];
+      dex.fetchPairsForTokens = async () => new Map();
+      const order = [];
+      const jupiter = {
+        fetchRecentTokens: async () => [],
+        fetchTrendingTokens: async () => {
+          order.push("trending");
+          return [{ tokenAddress: "TRENDCOIN1" }];
+        },
+        fetchTokenDataBatch: async () => {
+          order.push("pairs");
+          return new Map();
+        },
+      };
+      const scanner = new Scanner(
+        db, { api: { sendMessage: async () => ({}) } }, dex, cfg,
+        null, null, null, null, null, null, jupiter,
+      );
+      await scanner.runOnce();
+      assert.deepEqual(
+        order,
+        ["pairs", "trending"],
+        "the pair fallback must use the shared client before trending does",
+      );
+      assert.equal(scanner.lastSummary.jupTrend, 1, "the late trending leg still reports its rows");
+      assert.ok(
+        scanner.lastSummary.feedLegMs && scanner.lastSummary.feedLegMs.jupTrend !== undefined,
+        "and it is still measured as the jupTrend feed leg",
+      );
+      // The late rows were never asked for pairs, so they must not inflate
+      // pairsMissing — that number is the pair-coverage gap.
+      assert.equal(scanner.lastSummary.pairsMissingFeed, 1);
+      assert.equal(scanner.lastSummary.pairsMissing, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+      await t.cleanup();
+    }
+  });
+
   await test("Scanner: the pool stage's sub-stages are named, in the scan's order", () => {
     // The 2026-10-01 outage's only reading was "cut in the pool stage (13625ms
     // in)" — the stage that spent 13.6s was one unlabelled block of four
@@ -14845,6 +14899,24 @@ async function main() {
     assert.deepEqual(await queued, [], "a cut ask answers empty");
     await new Promise((r) => setTimeout(r, 250));
     assert.equal(calls.length, 1, "and the queued /recent call is never dispatched");
+  });
+
+  await test("fetchTrendingTokens: the caller's abort keeps a queued trending call off the wire", async () => {
+    // The late trending leg carries its window as an abort, like /recent.
+    const calls = [];
+    const client = new JupTokensClient({ jupiterRequestIntervalMs: 200 }, async (url) => {
+      calls.push(String(url));
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+    await client.fetchRecentTokens(3);
+    assert.equal(calls.length, 1, "the first call takes the lane");
+    const ac = new AbortController();
+    const queued = client.fetchTrendingTokens(3, null, ac.signal);
+    await new Promise((r) => setTimeout(r, 20));
+    ac.abort(new Error("trend window spent"));
+    assert.deepEqual(await queued, [], "a cut ask answers empty");
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(calls.length, 1, "and the queued trending call is never dispatched");
   });
 
   await test("fetchOrganicScore: the card read takes the priority slot instead of queueing behind a bulk lane", async () => {
@@ -24098,7 +24170,16 @@ async function main() {
       };
       const { scanner } = await chainScanner(
         { JUPITER_TRENDING_LIMIT: "100" },
-        { t, geckoPools: () => [], pumpCoins: () => [], meteoraPools: () => [], jupiter },
+        {
+          t,
+          geckoPools: () => [],
+          // The trending leg now runs AFTER the pair phase, so the tick needs
+          // another feed's coin to reach that phase (an empty feed and pool
+          // returns early at empty-feed-and-pool, before the late asks).
+          pumpCoins: () => [{ tokenAddress: mint("TrendPumpN1") }],
+          meteoraPools: () => [],
+          jupiter,
+        },
       );
       await scanner.runOnce();
       assert.deepEqual(
