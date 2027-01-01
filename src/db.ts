@@ -1816,6 +1816,16 @@ export interface TickLegInsert {
   /** Pair cache bridge contribution and uncovered pool coins. */
   pairsReused: number | null;
   pairsMissing: number | null;
+  /** Feed half of `pairsMissing` — fresh launches, often no pair by design. */
+  pairsMissingFeed: number | null;
+  /** Rotation-slice half — coins that had a pair and were left unanswered. */
+  pairsMissingPool: number | null;
+  /** Coins the Jupiter pair fallback asked for (see ScanSummary). */
+  pairsFallbackAsked: number | null;
+  /** Of those, the coins Jupiter returned no pair for. */
+  pairsFallbackNoPair: number | null;
+  /** Missing coins the fallback could not ask for because no room was left. */
+  pairsFallbackNoRoom: number | null;
   /** Pool rows evaluated this tick and rows reused from a stale snapshot. */
   poolSliced: number | null;
   poolStale: number | null;
@@ -3271,6 +3281,11 @@ export class Db {
           organic_why TEXT,
           pairs_reused INTEGER,
           pairs_missing INTEGER,
+          pairs_missing_feed INTEGER,
+          pairs_missing_pool INTEGER,
+          pairs_fallback_asked INTEGER,
+          pairs_fallback_no_pair INTEGER,
+          pairs_fallback_no_room INTEGER,
           pool_sliced INTEGER,
           pool_stale INTEGER,
           pool_lanes TEXT,
@@ -3707,6 +3722,14 @@ export class Db {
     // only totals. Unconditional — addColumnIfMissing is idempotent.
     await this.addColumnIfMissing("tick_legs", "pairs_reused", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pairs_missing", "INTEGER");
+    // The missing split and the fallback's own outcome (2027-01-01): a
+    // residual `pairs_missing` could not be attributed from the durable row
+    // without them. Unconditional — addColumnIfMissing is idempotent.
+    await this.addColumnIfMissing("tick_legs", "pairs_missing_feed", "INTEGER");
+    await this.addColumnIfMissing("tick_legs", "pairs_missing_pool", "INTEGER");
+    await this.addColumnIfMissing("tick_legs", "pairs_fallback_asked", "INTEGER");
+    await this.addColumnIfMissing("tick_legs", "pairs_fallback_no_pair", "INTEGER");
+    await this.addColumnIfMissing("tick_legs", "pairs_fallback_no_room", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pool_sliced", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pool_stale", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pool_lanes", "TEXT");
@@ -4913,7 +4936,9 @@ export class Db {
     const res = await this.get().execute({
       sql: `SELECT at, via, ms, profiles, pool, pairs, pairs_jup, jup, pump,
                    meteora, raydium, geo, boosts, feed_legs, candidates,
-                   pushed, organic_why, pairs_reused, pairs_missing, pool_sliced,
+                   pushed, organic_why, pairs_reused, pairs_missing,
+                   pairs_missing_feed, pairs_missing_pool, pairs_fallback_asked,
+                   pairs_fallback_no_pair, pairs_fallback_no_room, pool_sliced,
                    pool_stale, pool_lanes, pool_served, pool_zone_candidates,
                    pool_zone_pushed, feed_candidates, feed_candidates_unique,
                    feed_pushes, candidate_funnel, pool_far_filtered,
@@ -4942,6 +4967,11 @@ export class Db {
       organicWhy: r.organic_why === null ? null : String(r.organic_why),
       pairsReused: numOrNull(r.pairs_reused),
       pairsMissing: numOrNull(r.pairs_missing),
+      pairsMissingFeed: numOrNull(r.pairs_missing_feed),
+      pairsMissingPool: numOrNull(r.pairs_missing_pool),
+      pairsFallbackAsked: numOrNull(r.pairs_fallback_asked),
+      pairsFallbackNoPair: numOrNull(r.pairs_fallback_no_pair),
+      pairsFallbackNoRoom: numOrNull(r.pairs_fallback_no_room),
       poolSliced: numOrNull(r.pool_sliced),
       poolStale: numOrNull(r.pool_stale),
       poolLanes: parsePoolZoneCounts(r.pool_lanes),
@@ -5131,13 +5161,15 @@ export class Db {
         sql: `INSERT OR REPLACE INTO tick_legs
                 (at, via, ms, profiles, pool, pairs, pairs_jup, jup, pump,
                  meteora, raydium, geo, boosts, feed_legs, candidates, pushed,
-                 organic_why, pairs_reused, pairs_missing, pool_sliced,
+                 organic_why, pairs_reused, pairs_missing, pairs_missing_feed,
+                 pairs_missing_pool, pairs_fallback_asked,
+                 pairs_fallback_no_pair, pairs_fallback_no_room, pool_sliced,
                  pool_stale, pool_lanes, pool_served, pool_zone_candidates,
                  pool_zone_pushed, feed_candidates, feed_candidates_unique,
                  feed_pushes, candidate_funnel, pool_far_filtered,
                  pool_far_explored, pool_hot_filtered, pool_hot_explored,
                  pool_misses, pool_unreadable, aged_eval)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           leg.at,
           leg.via,
@@ -5158,6 +5190,11 @@ export class Db {
           leg.organicWhy,
           leg.pairsReused,
           leg.pairsMissing,
+          leg.pairsMissingFeed,
+          leg.pairsMissingPool,
+          leg.pairsFallbackAsked,
+          leg.pairsFallbackNoPair,
+          leg.pairsFallbackNoRoom,
           leg.poolSliced,
           leg.poolStale,
           leg.poolLanes === null ? null : JSON.stringify(leg.poolLanes),

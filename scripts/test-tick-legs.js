@@ -119,6 +119,9 @@ test("a full tick maps every leg and the front split", () => {
         pairsMissing: 3,
         pairsMissingFeed: 2,
         pairsMissingPool: 1,
+        pairsFallbackAsked: 5,
+        pairsFallbackNoPair: 2,
+        pairsFallbackNoRoom: 1,
         evalMs: 1624,
         dbMs: 1200,
         poolStale: 1259,
@@ -202,6 +205,9 @@ test("a full tick maps every leg and the front split", () => {
   assert.equal(row.pairsMissing, 3);
   assert.equal(row.pairsMissingFeed, 2, "the feed half is carried into the ring");
   assert.equal(row.pairsMissingPool, 1, "the actionable pool half is carried too");
+  assert.equal(row.pairsFallbackAsked, 5, "the fallback's ask is carried");
+  assert.equal(row.pairsFallbackNoPair, 2, "Jupiter's no-pair answer is carried apart");
+  assert.equal(row.pairsFallbackNoRoom, 1, "the no-room loss is carried too");
   assert.equal(row.evalMs, 1624);
   assert.equal(row.dbMs, 1200);
   assert.equal(row.poolStale, 1259);
@@ -306,6 +312,9 @@ test("a cut tick with no summary records null legs, not zeros", () => {
   assert.equal(row.pairsReused, null, "no summary = no fabricated bridge count");
   assert.equal(row.pairsMissingFeed, null);
   assert.equal(row.pairsMissingPool, null);
+  assert.equal(row.pairsFallbackAsked, null, "no summary = no fabricated fallback outcome");
+  assert.equal(row.pairsFallbackNoPair, null);
+  assert.equal(row.pairsFallbackNoRoom, null);
   assert.equal(row.feedLegMs, null, "no summary = no feed legs, not empty maps");
   assert.equal(row.feedJoinMs, null);
   assert.equal(row.evalMs, null);

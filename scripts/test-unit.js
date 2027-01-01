@@ -5988,7 +5988,9 @@ async function main() {
       "the leg must fire on the transport reading, a pool hole OR a feed gap over the trigger",
     );
     assert.ok(
-      scannerSrc.includes("fetchTokenDataBatch(fallback.missing,frontDeadline,)"),
+      scannerSrc.includes(
+        "fetchTokenDataBatch(fallback.missing,frontDeadline,undefined,undefined,outcome,)",
+      ),
       "the leg must ask the plan's ordered missing list",
     );
     assert.ok(
@@ -5997,6 +5999,101 @@ async function main() {
         scannerSrc.includes("diag.pairsMissingPool=missingPool;"),
       "the published total must be the feed/pool split, never a third count",
     );
+  });
+
+  await test("Scanner: the fallback reports asked / no-pair / no-room so residual missing can be attributed", async () => {
+    // 2027-01-01: pairsMissingFeed/Pool splits WHERE the holes are; these
+    // counters split WHY the fallback left them: asked (handed to Jupiter and
+    // carried by a chunk), Jupiter answered no pair, or no room to ask.
+    const { Scanner } = require("../dist/scanner.js");
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+    const run = async ({ pairs, jupReturn }) => {
+      const local = tmpDb();
+      try {
+        const db = new Db(local.p, undefined, local.client);
+        await db.init();
+        await db.saveChatSettings({ chatId: "chat-on", ...DEFAULT_SETTINGS, enabled: true });
+        const cfg = loadConfig({});
+        const dex = new DexScreenerClient(cfg);
+        dex.fetchLatestSolanaProfiles = async () => [
+          { tokenAddress: "FEEDCOIN1" },
+          { tokenAddress: "FEEDCOIN2" },
+        ];
+        dex.fetchPairsForTokens = async () => pairs;
+        let askedMints = null;
+        const jupiter = {
+          fetchRecentTokens: async () => [],
+          fetchTrendingTokens: async () => [],
+          fetchTokenDataBatch: async (mints, _deadline, _signal, _max, outcome) => {
+            askedMints = mints;
+            if (outcome) outcome.skipped = jupReturn.skipped ?? 0;
+            return jupReturn.pairs;
+          },
+        };
+        const scanner = new Scanner(
+          db, { api: { sendMessage: async () => ({}) } }, dex, cfg,
+          null, null, null, null, null, null, jupiter,
+        );
+        await scanner.runOnce();
+        return { s: scanner.lastSummary, askedMints };
+      } finally {
+        await local.cleanup();
+      }
+    };
+    try {
+      // 2 feed coins, Dex answers none: under half, so the fallback runs.
+      // Jupiter answers one and has no pair for the other.
+      const partial = await run({
+        pairs: new Map(),
+        jupReturn: { pairs: new Map([["FEEDCOIN1", {}]]) },
+      });
+      assert.equal(partial.s?.pairsFallbackAsked, 2, "both missing coins were asked");
+      assert.equal(partial.s?.pairsFallbackNoPair, 1, "one came back with no pair");
+      assert.equal(partial.s?.pairsFallbackNoRoom, 0, "an entered leg reports room loss as 0, not absent");
+      assert.equal(partial.s?.pairsJup, 1);
+      assert.equal(partial.s?.pairsMissingFeed, 1);
+      assert.deepEqual(partial.askedMints, ["FEEDCOIN1", "FEEDCOIN2"]);
+      // A chunk the window never let start is NOT a "no pair": it is room.
+      const short = await run({
+        pairs: new Map(),
+        jupReturn: { pairs: new Map([["FEEDCOIN1", {}]]), skipped: 1 },
+      });
+      assert.equal(short.s?.pairsFallbackAsked, 1, "only the chunk that started is the ask");
+      assert.equal(short.s?.pairsFallbackNoPair, 0, "the answered coin had a pair");
+      assert.equal(short.s?.pairsFallbackNoRoom, 1, "the skipped coin is a room loss");
+      assert.equal(short.s?.pairsMissingFeed, 1);
+      // Dex answers both -> trigger not due -> the leg never runs and the
+      // counters stay absent (no reading, not zero).
+      const healthy = await run({
+        pairs: new Map([["FEEDCOIN1", {}], ["FEEDCOIN2", {}]]),
+        jupReturn: { pairs: new Map() },
+      });
+      assert.equal(healthy.s?.pairsFallbackAsked, undefined);
+      assert.equal(healthy.s?.pairsFallbackNoPair, undefined);
+      assert.equal(healthy.s?.pairsFallbackNoRoom, undefined);
+      assert.equal(healthy.s?.pairsMissing, 0);
+      // Wiring for the scanner-level room gate: the trigger was due but the
+      // window had no chunk's room, so the whole ask is a room loss.
+      const strip = (text) =>
+        text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "").replace(/\s+/g, "");
+      const scannerSrc = strip(
+        fs.readFileSync(path.join(__dirname, "..", "src", "scanner.ts"), "utf8"),
+      );
+      assert.ok(
+        scannerSrc.includes("diag.pairsFallbackAsked=fallback.missing.length-outcome.skipped;") &&
+          scannerSrc.includes("diag.pairsFallbackNoPair=diag.pairsFallbackAsked-answered;") &&
+          scannerSrc.includes("diag.pairsFallbackNoRoom=outcome.skipped;"),
+        "the fallback outcome must be the asked/no-pair/room split",
+      );
+      assert.ok(
+        scannerSrc.includes("diag.pairsFallbackNoRoom=fallback.missing.length;"),
+        "a due leg with no room must count the whole ask as room",
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   await test("Scanner.fillPairGapsFromPriorCache: bridge one tick, honour content age, never chain", () => {
@@ -9593,7 +9690,9 @@ async function main() {
         fs.readFileSync(path.join(__dirname, "..", "src", "scanner.ts"), "utf8"),
       );
       assert.ok(
-        scannerSrc.includes("fetchTokenDataBatch(fallback.missing,frontDeadline,)"),
+        scannerSrc.includes(
+          "fetchTokenDataBatch(fallback.missing,frontDeadline,undefined,undefined,outcome,)",
+        ),
         "the Jupiter fallback must be handed the front deadline too (no caller passed one before)",
       );
       assert.ok(
@@ -12138,6 +12237,11 @@ async function main() {
         organicWhy: "backoff",
         pairsReused: 12,
         pairsMissing: 2,
+        pairsMissingFeed: 1,
+        pairsMissingPool: 1,
+        pairsFallbackAsked: 4,
+        pairsFallbackNoPair: 3,
+        pairsFallbackNoRoom: 1,
         poolSliced: 140,
         poolStale: 0,
         poolLanes: { hot: 20, near: 70, far: 40, filler: 10 },
@@ -12188,6 +12292,11 @@ async function main() {
       assert.equal(rows[0].organicWhy, "backoff", "the card-read reason survives the tick");
       assert.equal(rows[0].pairsReused, 12, "the cache-bridge reading is durable, not only in /health");
       assert.equal(rows[0].pairsMissing, 2);
+      assert.equal(rows[0].pairsMissingFeed, 1, "the feed/pool split is durable");
+      assert.equal(rows[0].pairsMissingPool, 1, "and the actionable pool half too");
+      assert.equal(rows[0].pairsFallbackAsked, 4, "the fallback's outcome is durable");
+      assert.equal(rows[0].pairsFallbackNoPair, 3, "no-pair is stored apart from room");
+      assert.equal(rows[0].pairsFallbackNoRoom, 1, "and room loss has its own column");
       assert.equal(rows[0].poolSliced, 140);
       assert.equal(
         rows[0].agedEval,
@@ -12281,6 +12390,11 @@ async function main() {
       "feedLegs: summary.feedLegMs ?? null,",
       "organicWhy: summary.organicWhy ?? null,",
       "pairsJup: summary.pairsJup ?? null,",
+      "pairsMissingFeed: summary.pairsMissingFeed ?? null,",
+      "pairsMissingPool: summary.pairsMissingPool ?? null,",
+      "pairsFallbackAsked: summary.pairsFallbackAsked ?? null,",
+      "pairsFallbackNoPair: summary.pairsFallbackNoPair ?? null,",
+      "pairsFallbackNoRoom: summary.pairsFallbackNoRoom ?? null,",
     ]) {
       assert.ok(call.includes(needle), `the flush must hand over ${needle}`);
     }
@@ -14007,13 +14121,21 @@ async function main() {
     assert.equal(calls.length, 0, "a caller deadline already gone must not open a request");
     // (2) A window with less than one chunk's room (JUP_FALLBACK_MIN_ROOM_MS)
     // sends nothing either: the scanner must not stamp a leg it cannot spend.
-    assert.equal((await client.fetchTokenDataBatch([mint], Date.now() + 50)).size, 0);
+    // The outcome half reports that mint as skipped (room), not as no-pair.
+    const tooSmall = { skipped: 0 };
+    assert.equal(
+      (await client.fetchTokenDataBatch([mint], Date.now() + 50, undefined, undefined, tooSmall)).size,
+      0,
+    );
     assert.equal(calls.length, 0, "the leg must not be spent on a window too small for a chunk");
+    assert.equal(tooSmall.skipped, 1, "a mint no chunk could start for is reported as skipped");
     // (3) Control: a legitimate window fetches normally, and the caller's
     // deadline does NOT raise the leg's own 900ms cap.
-    const got = await client.fetchTokenDataBatch([mint], Date.now() + 5_000);
+    const normal = { skipped: 0 };
+    const got = await client.fetchTokenDataBatch([mint], Date.now() + 5_000, undefined, undefined, normal);
     assert.equal(calls.length, 1, "one chunk, one request");
     assert.equal(got.get(mint).marketCap, 123);
+    assert.equal(normal.skipped, 0, "a chunk that started is asked, not room-skipped");
     assert.equal(JUP_FALLBACK_MIN_ROOM_MS, 250, "the floor is the chunk loop's own number");
   });
 

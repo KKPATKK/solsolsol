@@ -3041,6 +3041,12 @@ export interface TickLegRow {
   pairsMissingFeed: number | null;
   /** Rotation-slice half — coins that had a pair and were left unanswered. */
   pairsMissingPool: number | null;
+  /** Coins the Jupiter pair fallback asked for (see ScanSummary). */
+  pairsFallbackAsked: number | null;
+  /** Of those, the coins Jupiter returned no pair for. */
+  pairsFallbackNoPair: number | null;
+  /** Missing coins the fallback could not ask for because no room was left. */
+  pairsFallbackNoRoom: number | null;
   evalMs: number | null;
   dbMs: number | null;
   /**
@@ -3152,6 +3158,9 @@ export function buildTickLegRow(input: {
     pairsMissing: s?.pairsMissing ?? null,
     pairsMissingFeed: s?.pairsMissingFeed ?? null,
     pairsMissingPool: s?.pairsMissingPool ?? null,
+    pairsFallbackAsked: s?.pairsFallbackAsked ?? null,
+    pairsFallbackNoPair: s?.pairsFallbackNoPair ?? null,
+    pairsFallbackNoRoom: s?.pairsFallbackNoRoom ?? null,
     evalMs: s?.evalMs ?? null,
     dbMs: s?.dbMs ?? null,
     poolStale: s?.poolStale ?? null,
@@ -6339,6 +6348,11 @@ async function runScan(
                 organicWhy: summary.organicWhy ?? null,
                 pairsReused: summary.pairsReused ?? null,
                 pairsMissing: summary.pairsMissing ?? null,
+                pairsMissingFeed: summary.pairsMissingFeed ?? null,
+                pairsMissingPool: summary.pairsMissingPool ?? null,
+                pairsFallbackAsked: summary.pairsFallbackAsked ?? null,
+                pairsFallbackNoPair: summary.pairsFallbackNoPair ?? null,
+                pairsFallbackNoRoom: summary.pairsFallbackNoRoom ?? null,
                 poolSliced: summary.poolSliced ?? null,
                 poolStale: summary.poolStale ?? null,
                 poolLanes: summary.poolSliceLanes ?? null,

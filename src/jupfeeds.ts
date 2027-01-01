@@ -546,6 +546,18 @@ export const JUP_FALLBACK_MIN_ROOM_MS = 250;
  */
 const JUP_FALLBACK_CONCURRENCY = 2;
 
+/**
+ * The half of one fetchTokenDataBatch result that is not a pair map: how many
+ * of the caller's mints no chunk could START for (the front window ran out, the
+ * provider was in a 429 pause, or the caller aborted). Those mints never went
+ * on the wire, so a reader must not count them as "Jupiter has no pair".
+ * Optional out-parameter: a caller that does not read it pays nothing, and
+ * every existing test double keeps its shape.
+ */
+export interface JupBatchOutcome {
+  skipped: number;
+}
+
 function n(v: unknown): number {
   const x = Number(v);
   return Number.isFinite(x) ? x : 0;
@@ -1292,6 +1304,8 @@ export class JupTokensClient {
      */
     signal?: AbortSignal,
     max = 500,
+    /** Optional outcome half: mints in chunks this call could not start. */
+    outcome?: JupBatchOutcome,
   ): Promise<Map<string, PairInfo>> {
     const out = new Map<string, PairInfo>();
     const list = mints.filter((m) => MINT_RE.test(m)).slice(0, Math.max(0, max));
@@ -1386,6 +1400,8 @@ export class JupTokensClient {
     // shared deadline. See JUP_FALLBACK_CONCURRENCY for why the lanes exist.
     const chunkCount = Math.ceil(asked.length / JUP_BATCH_SIZE);
     let nextChunk = 0;
+    // Mints carried by chunks that actually started on the wire (see outcome).
+    let dispatched = 0;
     // Readings this tick fetched from the wire, grouped by their bucket so the
     // colo entries can be merged (read-modify-write) once the lanes settle.
     const freshByBucket = new Map<
@@ -1411,6 +1427,7 @@ export class JupTokensClient {
           (nextChunk + 1) * JUP_BATCH_SIZE,
         );
         nextChunk += 1;
+        dispatched += chunk.length;
         // Race the request itself against the remaining budget: checking the
         // deadline BETWEEN chunks bounds the loop but not a single hung
         // request (each get() carries its own multi-second transport
@@ -1471,6 +1488,10 @@ export class JupTokensClient {
         () => lane(),
       ),
     );
+    // Mints whose chunk never started (window gone, 429 pause, abort): the
+    // caller reads this beside the returned map so they are not counted as
+    // "asked, no pair" — see JupBatchOutcome.
+    if (outcome) outcome.skipped = asked.length - dispatched;
     // PUBLISH TO THE COLO, merged at WRITE time and awaited.
     //
     // WHY THE RE-READ (2026-10-24, first measurement of this design): the

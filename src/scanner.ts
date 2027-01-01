@@ -3802,6 +3802,27 @@ export interface ScanSummary {
    * gates could have judged unanswered (see pairFallbackPlan).
    */
   pairsMissingPool?: number;
+  /**
+   * Coins the Jupiter pair fallback ASKED for this tick: the plan's missing
+   * list minus the mints in chunks the call could not start inside the front
+   * window (see JupBatchOutcome.skipped). Includes mints answered from the
+   * pair cache. Absent when the leg did not enter.
+   */
+  pairsFallbackAsked?: number;
+  /**
+   * Of `pairsFallbackAsked`, the coins Jupiter returned NO pair for. Read with
+   * `pairsFallbackNoRoom` and the feed/pool split: residual `pairsMissing` is
+   * `noPair` + `noRoom` + coins no fallback trigger asked for at all.
+   */
+  pairsFallbackNoPair?: number;
+  /**
+   * Missing coins the fallback could not ask because no room was left: on an
+   * entered leg, the mints in chunks the call could not start inside the
+   * window (0 = every coin was asked); when the trigger was due but the
+   * window had less than one chunk's room (see JUP_FALLBACK_MIN_ROOM_MS), the
+   * whole ask. Absent when the leg did not enter and lost nothing to room.
+   */
+  pairsFallbackNoRoom?: number;
   fails: {
     mcap: number;
     chg: number;
@@ -8140,33 +8161,55 @@ export class Scanner {
       // bonding-curve coins with no pair while the pool tail starved.
       const feedTokens = new Set(feedOnly.map((p) => p.tokenAddress));
       const fallback = pairFallbackPlan(addresses, poolTokens, pairsByToken, feedTokens);
-      if (
-        (fallback.underHalfCoverage ||
-          fallback.poolMissing > 0 ||
-          fallback.feedMissing > PAIR_FEED_GAP_TRIGGER) &&
-        this.jupiter &&
-        frontDeadline - Date.now() > JUP_FALLBACK_MIN_ROOM_MS
-      ) {
-        this.enterStage("pairs-jup", seq);
-        const beforeJup = pairsByToken.size;
-        try {
-          for (const [k, v] of await this.jupiter.fetchTokenDataBatch(
-            fallback.missing,
-            frontDeadline,
-          )) {
-            pairsByToken.set(k, v);
-            // Jupiter answered it after all: the bridge did not fill this
-            // address in the final map, so it must not be counted as reused
-            // (nor be blocked from reuse next tick).
-            reusedPairs.delete(k);
+      const fallbackDue =
+        fallback.underHalfCoverage ||
+        fallback.poolMissing > 0 ||
+        fallback.feedMissing > PAIR_FEED_GAP_TRIGGER;
+      if (fallbackDue && this.jupiter) {
+        if (frontDeadline - Date.now() > JUP_FALLBACK_MIN_ROOM_MS) {
+          this.enterStage("pairs-jup", seq);
+          const beforeJup = pairsByToken.size;
+          // The call's own outcome half (see JupBatchOutcome.skipped): mints
+          // in chunks the window never let start. Kept beside the ask so a
+          // residual `pairsMissing` can be split into asked / no-pair / room.
+          const outcome = { skipped: 0 };
+          let answered = 0;
+          try {
+            const pairs = await this.jupiter.fetchTokenDataBatch(
+              fallback.missing,
+              frontDeadline,
+              undefined,
+              undefined,
+              outcome,
+            );
+            for (const [k, v] of pairs) {
+              pairsByToken.set(k, v);
+              // Jupiter answered it after all: the bridge did not fill this
+              // address in the final map, so it must not be counted as reused
+              // (nor be blocked from reuse next tick).
+              reusedPairs.delete(k);
+            }
+            answered = pairs.size;
+          } catch (err) {
+            console.error(
+              "[scanner] jupiter pair fallback failed:",
+              err instanceof Error ? err.message : err,
+            );
           }
-        } catch (err) {
-          console.error(
-            "[scanner] jupiter pair fallback failed:",
-            err instanceof Error ? err.message : err,
-          );
+          diag.pairsJup = pairsByToken.size - beforeJup;
+          // THE FALLBACK'S OWN OUTCOME (2027-01-01): what the leg asked, what
+          // Jupiter returned no pair for, and what no room left unasked. Read
+          // with the feed/pool split: residual missing the fallback DID ask
+          // for is `pairsFallbackNoPair`; the rest is room or trigger.
+          diag.pairsFallbackAsked = fallback.missing.length - outcome.skipped;
+          diag.pairsFallbackNoPair = diag.pairsFallbackAsked - answered;
+          diag.pairsFallbackNoRoom = outcome.skipped;
+        } else {
+          // Trigger due, client present, but less than one chunk's room left:
+          // the leg does not enter (see JUP_FALLBACK_MIN_ROOM_MS), so the whole
+          // ask is a room loss rather than a "Jupiter has no pair".
+          diag.pairsFallbackNoRoom = fallback.missing.length;
         }
-        diag.pairsJup = pairsByToken.size - beforeJup;
       }
       // JUPITER /recent AFTER THE PAIR FALLBACK (2026-12-31). See the note at
       // the feed-phase declaration: the shared client's window and its 429
