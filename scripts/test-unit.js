@@ -6023,12 +6023,17 @@ async function main() {
         ];
         dex.fetchPairsForTokens = async () => pairs;
         let askedMints = null;
+        const rate = { http429: 0, non2xx: 0, backoff: 0 };
         const jupiter = {
           fetchRecentTokens: async () => [],
           fetchTrendingTokens: async () => [],
+          rateStats: () => ({ ...rate }),
           fetchTokenDataBatch: async (mints, _deadline, _signal, _max, outcome) => {
             askedMints = mints;
             if (outcome) outcome.skipped = jupReturn.skipped ?? 0;
+            rate.http429 += jupReturn.http429 ?? 0;
+            rate.non2xx += jupReturn.non2xx ?? 0;
+            rate.backoff += jupReturn.backoff ?? 0;
             return jupReturn.pairs;
           },
         };
@@ -6047,8 +6052,11 @@ async function main() {
       // Jupiter answers one and has no pair for the other.
       const partial = await run({
         pairs: new Map(),
-        jupReturn: { pairs: new Map([["FEEDCOIN1", {}]]) },
+        jupReturn: { pairs: new Map([["FEEDCOIN1", {}]]), http429: 1, non2xx: 2, backoff: 3 },
       });
+      assert.equal(partial.s?.jupHttp429, 1, "the tick carries the Jupiter 429 delta");
+      assert.equal(partial.s?.jupNon2xx, 2, "and the other non-2xx answers");
+      assert.equal(partial.s?.jupBackoff, 3, "and the calls the 429 pause kept off the wire");
       assert.equal(partial.s?.pairsFallbackAsked, 2, "both missing coins were asked");
       assert.equal(partial.s?.pairsFallbackNoPair, 1, "one came back with no pair");
       assert.equal(partial.s?.pairsFallbackNoRoom, 0, "an entered leg reports room loss as 0, not absent");
@@ -6074,6 +6082,9 @@ async function main() {
       assert.equal(healthy.s?.pairsFallbackNoPair, undefined);
       assert.equal(healthy.s?.pairsFallbackNoRoom, undefined);
       assert.equal(healthy.s?.pairsMissing, 0);
+      assert.equal(healthy.s?.jupHttp429, 0, "a clean tick reads zero, not absent");
+      assert.equal(healthy.s?.jupNon2xx, 0);
+      assert.equal(healthy.s?.jupBackoff, 0);
       // Wiring for the scanner-level room gate: the trigger was due but the
       // window had no chunk's room, so the whole ask is a room loss.
       const strip = (text) =>
@@ -12242,6 +12253,9 @@ async function main() {
         pairsFallbackAsked: 4,
         pairsFallbackNoPair: 3,
         pairsFallbackNoRoom: 1,
+        jupHttp429: 2,
+        jupNon2xx: 1,
+        jupBackoff: 3,
         poolSliced: 140,
         poolStale: 0,
         poolLanes: { hot: 20, near: 70, far: 40, filler: 10 },
@@ -12297,6 +12311,9 @@ async function main() {
       assert.equal(rows[0].pairsFallbackAsked, 4, "the fallback's outcome is durable");
       assert.equal(rows[0].pairsFallbackNoPair, 3, "no-pair is stored apart from room");
       assert.equal(rows[0].pairsFallbackNoRoom, 1, "and room loss has its own column");
+      assert.equal(rows[0].jupHttp429, 2, "Jupiter 429s are durable, not only in the live summary");
+      assert.equal(rows[0].jupNon2xx, 1, "other non-2xx answers are stored apart from 429");
+      assert.equal(rows[0].jupBackoff, 3, "and the calls a 429 pause kept off the wire");
       assert.equal(rows[0].poolSliced, 140);
       assert.equal(
         rows[0].agedEval,
@@ -12395,6 +12412,9 @@ async function main() {
       "pairsFallbackAsked: summary.pairsFallbackAsked ?? null,",
       "pairsFallbackNoPair: summary.pairsFallbackNoPair ?? null,",
       "pairsFallbackNoRoom: summary.pairsFallbackNoRoom ?? null,",
+      "jupHttp429: summary.jupHttp429 ?? null,",
+      "jupNon2xx: summary.jupNon2xx ?? null,",
+      "jupBackoff: summary.jupBackoff ?? null,",
     ]) {
       assert.ok(call.includes(needle), `the flush must hand over ${needle}`);
     }
@@ -16076,6 +16096,33 @@ async function main() {
     assert.deepEqual(await client.fetchRecentTokens(3), [], "a 429 answers no rows");
     const pause = client.rateLimitedForMs();
     assert.ok(pause > 900 && pause <= 2_100, `a two-second window must pause ~2s, not 5min (${pause}ms)`);
+    assert.deepEqual(
+      client.rateStats(),
+      { http429: 1, non2xx: 0, backoff: 0 },
+      "the 429 is counted for the durable tick row",
+    );
+    // A bulk call inside the pause is NOT sent and is counted as backoff.
+    assert.deepEqual(await client.fetchRecentTokens(3), []);
+    assert.deepEqual(
+      client.rateStats(),
+      { http429: 1, non2xx: 0, backoff: 1 },
+      "a call the pause kept off the wire is a backoff, not a 429",
+    );
+    // Another failure kind (non-429 non-2xx) has its own counter; a success
+    // moves none of them.
+    client.rateLimitedUntil = 0;
+    const other = new JupTokensClient(
+      { jupiterRequestIntervalMs: 0 },
+      async () => new Response("upstream", { status: 503 }),
+    );
+    await other.fetchRecentTokens(3);
+    assert.deepEqual(other.rateStats(), { http429: 0, non2xx: 1, backoff: 0 });
+    const fine = new JupTokensClient(
+      { jupiterRequestIntervalMs: 0 },
+      async () => new Response("[]", { status: 200 }),
+    );
+    await fine.fetchRecentTokens(3);
+    assert.deepEqual(fine.rateStats(), { http429: 0, non2xx: 0, backoff: 0 });
   });
 
   await test("429: the card read still gets ONE attempt while the client is paused, and a success ends the pause", async () => {

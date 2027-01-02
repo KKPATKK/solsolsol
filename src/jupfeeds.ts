@@ -721,6 +721,10 @@ export class JupTokensClient {
    */
   private pairEdgeHits = 0;
   private pairEdgeMisses = 0;
+  /** Cumulative per-isolate failure counters (see rateStats). */
+  private http429Count = 0;
+  private non2xxCount = 0;
+  private backoffSkips = 0;
   /** The colo cache this client shares with every other isolate (see the key). */
   private readonly pairEdgeCache: JupPairEdgeCache | null;
 
@@ -791,6 +795,24 @@ export class JupTokensClient {
       size: this.pairCache.size,
       edgeHits: this.pairEdgeHits,
       edgeMisses: this.pairEdgeMisses,
+    };
+  }
+
+  /**
+   * Jupiter's HEALTH counters (2027-01-02), read by the scan as a per-tick
+   * delta like pairCacheStats so the durable tick row can show a 429/backoff
+   * rise directly:
+   *  - `http429`: responses with HTTP 429 (each one arms a pause);
+   *  - `non2xx`: other non-2xx answers (4xx/5xx), so http429 + non2xx = all
+   *    bad HTTP answers;
+   *  - `backoff`: calls NOT sent because a 429 pause was active (the entry
+   *    check and the dispatch re-check, bulk lanes only).
+   */
+  rateStats(): { http429: number; non2xx: number; backoff: number } {
+    return {
+      http429: this.http429Count,
+      non2xx: this.non2xxCount,
+      backoff: this.backoffSkips,
     };
   }
 
@@ -902,7 +924,10 @@ export class JupTokensClient {
     priority = false,
     allowPaused = false,
   ): Promise<unknown> {
-    if (this.rateLimited() && !allowPaused) return null;
+    if (this.rateLimited() && !allowPaused) {
+      this.backoffSkips += 1;
+      return null;
+    }
     this.lastStatus = 0;
     try {
       const doFetch =
@@ -927,6 +952,7 @@ export class JupTokensClient {
           // stood-down one, and does NOT count in bulkStoodDown (that counter
           // is the card-slot trade only).
           if (!allowPaused && this.rateLimited()) {
+            this.backoffSkips += 1;
             return Promise.resolve(null);
           }
           // The card's reserved slot (see JUP_WINDOW_BULK_MAX). Checked at
@@ -956,13 +982,17 @@ export class JupTokensClient {
       // can name what happened (see lastStatus / JupCardReadNote).
       this.lastStatus = res.status;
       if (res.status === 429) {
+        this.http429Count += 1;
         const now = Date.now();
         // What the provider advertises, clamped — see rateLimitPauseMs for the
         // measured 5-requests-per-10s window this replaced a fixed 5min with.
         this.rateLimitedUntil = now + rateLimitPauseMs(res.headers, now);
         return null;
       }
-      if (!res.ok) return null;
+      if (!res.ok) {
+        this.non2xxCount += 1;
+        return null;
+      }
       // An answer to the PROBE proves the provider is serving us again AFTER
       // the refusal, so end the pause early instead of sitting out the rest of
       // it (the feeds benefit on the next tick). A concurrent BULK answer is

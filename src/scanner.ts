@@ -3345,6 +3345,15 @@ export interface ScanSummary {
     edgeMisses?: number;
   } | null;
   /**
+   * Jupiter's own HTTP/backoff readings for THIS tick (2027-01-02): HTTP 429
+   * answers, other non-2xx answers, and calls not sent because a 429 pause was
+   * active — deltas of the client's per-isolate counters (jupfeeds.rateStats).
+   * Absent when the tick cut early or the client publishes no counters.
+   */
+  jupHttp429?: number;
+  jupNon2xx?: number;
+  jupBackoff?: number;
+  /**
    * The last card read's reason (see JupCardReadNote): `ok` | `backoff` (a 429
    * has the client paused — the whole JUP_RATE_LIMIT_BACKOFF_MS window loses
    * every card line, and the Jupiter gates fail open inside it) | `http` (see
@@ -6595,6 +6604,9 @@ export class Scanner {
     // publishes a delta, so a reader never has to subtract two snapshots it
     // did not take.
     const jupPairCacheBefore = this.jupiter?.pairCacheStats?.() ?? null;
+    // Same shape for Jupiter's 429 / non-2xx / backoff counters (see
+    // ScanSummary.jupHttp429): the tick publishes their delta.
+    const jupRateBefore = this.jupiter?.rateStats?.() ?? null;
     const tickDeadline = startedAt + SCAN_TICK_DEADLINE_MS;
     // The front phases (feeds + pool read + pair fetch) must ALL be done by
     // here, so the gate/push phase below always keeps its reserved slice of
@@ -9947,6 +9959,12 @@ export class Scanner {
                   (jupPairCacheAfter.edgeMisses ?? 0) - (jupPairCacheBefore.edgeMisses ?? 0),
               }
             : null;
+        const jupRateAfter = this.jupiter?.rateStats?.() ?? null;
+        if (jupRateBefore && jupRateAfter) {
+          diag.jupHttp429 = jupRateAfter.http429 - jupRateBefore.http429;
+          diag.jupNon2xx = jupRateAfter.non2xx - jupRateBefore.non2xx;
+          diag.jupBackoff = jupRateAfter.backoff - jupRateBefore.backoff;
+        }
         // Flurry RPC spend is cumulative across ticks (isolate lifetime) —
         // surface it on every heartbeat so actual cost stays observable.
         const fs = this.flurry?.stats();

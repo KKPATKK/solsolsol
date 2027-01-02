@@ -122,6 +122,9 @@ test("a full tick maps every leg and the front split", () => {
         pairsFallbackAsked: 5,
         pairsFallbackNoPair: 2,
         pairsFallbackNoRoom: 1,
+        jupHttp429: 2,
+        jupNon2xx: 1,
+        jupBackoff: 3,
         evalMs: 1624,
         dbMs: 1200,
         poolStale: 1259,
@@ -208,6 +211,9 @@ test("a full tick maps every leg and the front split", () => {
   assert.equal(row.pairsFallbackAsked, 5, "the fallback's ask is carried");
   assert.equal(row.pairsFallbackNoPair, 2, "Jupiter's no-pair answer is carried apart");
   assert.equal(row.pairsFallbackNoRoom, 1, "the no-room loss is carried too");
+  assert.equal(row.jupHttp429, 2, "Jupiter's 429 count is carried into the ring");
+  assert.equal(row.jupNon2xx, 1, "and its other non-2xx answers");
+  assert.equal(row.jupBackoff, 3, "and the backoff-skipped calls");
   assert.equal(row.evalMs, 1624);
   assert.equal(row.dbMs, 1200);
   assert.equal(row.poolStale, 1259);
@@ -315,6 +321,9 @@ test("a cut tick with no summary records null legs, not zeros", () => {
   assert.equal(row.pairsFallbackAsked, null, "no summary = no fabricated fallback outcome");
   assert.equal(row.pairsFallbackNoPair, null);
   assert.equal(row.pairsFallbackNoRoom, null);
+  assert.equal(row.jupHttp429, null, "no summary = no fabricated 429 count");
+  assert.equal(row.jupNon2xx, null);
+  assert.equal(row.jupBackoff, null);
   assert.equal(row.feedLegMs, null, "no summary = no feed legs, not empty maps");
   assert.equal(row.feedJoinMs, null);
   assert.equal(row.evalMs, null);

@@ -3047,6 +3047,10 @@ export interface TickLegRow {
   pairsFallbackNoPair: number | null;
   /** Missing coins the fallback could not ask for because no room was left. */
   pairsFallbackNoRoom: number | null;
+  /** Jupiter HTTP 429 / other non-2xx answers / backoff-skipped calls. */
+  jupHttp429: number | null;
+  jupNon2xx: number | null;
+  jupBackoff: number | null;
   evalMs: number | null;
   dbMs: number | null;
   /**
@@ -3161,6 +3165,9 @@ export function buildTickLegRow(input: {
     pairsFallbackAsked: s?.pairsFallbackAsked ?? null,
     pairsFallbackNoPair: s?.pairsFallbackNoPair ?? null,
     pairsFallbackNoRoom: s?.pairsFallbackNoRoom ?? null,
+    jupHttp429: s?.jupHttp429 ?? null,
+    jupNon2xx: s?.jupNon2xx ?? null,
+    jupBackoff: s?.jupBackoff ?? null,
     evalMs: s?.evalMs ?? null,
     dbMs: s?.dbMs ?? null,
     poolStale: s?.poolStale ?? null,
@@ -6353,6 +6360,9 @@ async function runScan(
                 pairsFallbackAsked: summary.pairsFallbackAsked ?? null,
                 pairsFallbackNoPair: summary.pairsFallbackNoPair ?? null,
                 pairsFallbackNoRoom: summary.pairsFallbackNoRoom ?? null,
+                jupHttp429: summary.jupHttp429 ?? null,
+                jupNon2xx: summary.jupNon2xx ?? null,
+                jupBackoff: summary.jupBackoff ?? null,
                 poolSliced: summary.poolSliced ?? null,
                 poolStale: summary.poolStale ?? null,
                 poolLanes: summary.poolSliceLanes ?? null,

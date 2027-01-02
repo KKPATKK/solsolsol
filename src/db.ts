@@ -1826,6 +1826,10 @@ export interface TickLegInsert {
   pairsFallbackNoPair: number | null;
   /** Missing coins the fallback could not ask for because no room was left. */
   pairsFallbackNoRoom: number | null;
+  /** Jupiter HTTP 429 / other non-2xx answers / backoff-skipped calls this tick. */
+  jupHttp429: number | null;
+  jupNon2xx: number | null;
+  jupBackoff: number | null;
   /** Pool rows evaluated this tick and rows reused from a stale snapshot. */
   poolSliced: number | null;
   poolStale: number | null;
@@ -3286,6 +3290,9 @@ export class Db {
           pairs_fallback_asked INTEGER,
           pairs_fallback_no_pair INTEGER,
           pairs_fallback_no_room INTEGER,
+          jup_http429 INTEGER,
+          jup_non2xx INTEGER,
+          jup_backoff INTEGER,
           pool_sliced INTEGER,
           pool_stale INTEGER,
           pool_lanes TEXT,
@@ -3730,6 +3737,12 @@ export class Db {
     await this.addColumnIfMissing("tick_legs", "pairs_fallback_asked", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pairs_fallback_no_pair", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pairs_fallback_no_room", "INTEGER");
+    // Jupiter's own 429 / non-2xx / backoff counts (2027-01-02): without them
+    // a 240-tick window could only guess a Jupiter 429 from missing pairs.
+    // Unconditional — addColumnIfMissing is idempotent.
+    await this.addColumnIfMissing("tick_legs", "jup_http429", "INTEGER");
+    await this.addColumnIfMissing("tick_legs", "jup_non2xx", "INTEGER");
+    await this.addColumnIfMissing("tick_legs", "jup_backoff", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pool_sliced", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pool_stale", "INTEGER");
     await this.addColumnIfMissing("tick_legs", "pool_lanes", "TEXT");
@@ -4938,7 +4951,8 @@ export class Db {
                    meteora, raydium, geo, boosts, feed_legs, candidates,
                    pushed, organic_why, pairs_reused, pairs_missing,
                    pairs_missing_feed, pairs_missing_pool, pairs_fallback_asked,
-                   pairs_fallback_no_pair, pairs_fallback_no_room, pool_sliced,
+                   pairs_fallback_no_pair, pairs_fallback_no_room,
+                   jup_http429, jup_non2xx, jup_backoff, pool_sliced,
                    pool_stale, pool_lanes, pool_served, pool_zone_candidates,
                    pool_zone_pushed, feed_candidates, feed_candidates_unique,
                    feed_pushes, candidate_funnel, pool_far_filtered,
@@ -4972,6 +4986,9 @@ export class Db {
       pairsFallbackAsked: numOrNull(r.pairs_fallback_asked),
       pairsFallbackNoPair: numOrNull(r.pairs_fallback_no_pair),
       pairsFallbackNoRoom: numOrNull(r.pairs_fallback_no_room),
+      jupHttp429: numOrNull(r.jup_http429),
+      jupNon2xx: numOrNull(r.jup_non2xx),
+      jupBackoff: numOrNull(r.jup_backoff),
       poolSliced: numOrNull(r.pool_sliced),
       poolStale: numOrNull(r.pool_stale),
       poolLanes: parsePoolZoneCounts(r.pool_lanes),
@@ -5163,13 +5180,14 @@ export class Db {
                  meteora, raydium, geo, boosts, feed_legs, candidates, pushed,
                  organic_why, pairs_reused, pairs_missing, pairs_missing_feed,
                  pairs_missing_pool, pairs_fallback_asked,
-                 pairs_fallback_no_pair, pairs_fallback_no_room, pool_sliced,
+                 pairs_fallback_no_pair, pairs_fallback_no_room,
+                 jup_http429, jup_non2xx, jup_backoff, pool_sliced,
                  pool_stale, pool_lanes, pool_served, pool_zone_candidates,
                  pool_zone_pushed, feed_candidates, feed_candidates_unique,
                  feed_pushes, candidate_funnel, pool_far_filtered,
                  pool_far_explored, pool_hot_filtered, pool_hot_explored,
                  pool_misses, pool_unreadable, aged_eval)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [
           leg.at,
           leg.via,
@@ -5195,6 +5213,9 @@ export class Db {
           leg.pairsFallbackAsked,
           leg.pairsFallbackNoPair,
           leg.pairsFallbackNoRoom,
+          leg.jupHttp429,
+          leg.jupNon2xx,
+          leg.jupBackoff,
           leg.poolSliced,
           leg.poolStale,
           leg.poolLanes === null ? null : JSON.stringify(leg.poolLanes),
